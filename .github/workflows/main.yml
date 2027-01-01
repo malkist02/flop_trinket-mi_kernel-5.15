@@ -1,0 +1,601 @@
+name: Build Kernel Ginkgo
+
+on:
+  workflow_dispatch:
+    inputs:
+      variant:
+        type: choice
+        default: "Vanilla"
+        options:
+          - Vanilla
+          - KSUNext-SUSFS
+          - BakaSU-SUSFS
+          - XXKSU-SUSFS
+          - MamboSU
+          - KowSU
+          - SukiSU-Nova
+          - ALL
+      version:
+        default: "v666.1"
+      device:
+        type: choice
+        default: "mitrinket"
+        options:
+          - mitrinket
+          - ginkgo
+          - laurel_sprout
+
+jobs:
+  prep:
+    name: ⚙️ Prepare matrix
+    runs-on: ubuntu-22.04
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - id: m
+        name: 🧩 Generate variant matrix
+        run: |
+          if [ "${{ inputs.variant }}" = "ALL" ]; then
+            echo 'matrix=["Vanilla","KSUNext-SUSFS","BakaSU-SUSFS","XXKSU-SUSFS","MamboSU","KowSU","SukiSU-Nova"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'matrix=["${{ inputs.variant }}"]' >> "$GITHUB_OUTPUT"
+          fi
+          echo "✅ Matrix ready"
+
+  build:
+    name: 🚀 Build Kernel (${{ matrix.variant }})
+    needs: prep
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        variant: ${{ fromJSON(needs.prep.outputs.matrix) }}
+    steps:
+      - name: 🧹 Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android
+          df -h /
+
+      - name: 📦 Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev ccache cpio \
+            zip curl git lz4 xz-utils python3 build-essential \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+          echo "✅ Dependencies installed"
+
+      - name: 🌟 Clone kernel source
+        uses: actions/checkout@v4
+        with:
+          ref: floppy-unity
+          fetch-depth: 1
+
+      - name: ✨ Rename kernel to DEMONITY
+        run: |
+          grep -rIl "LOCALVERSION" build arch/arm64/configs 2>/dev/null | xargs -r sed -i '/LOCALVERSION/ s/Floppy/DEMONITY/g'
+          grep -rIl -- "-Floppy-" build 2>/dev/null | xargs -r sed -i 's/-Floppy-/-DEMONITY-/g'
+          sed -i 's/^FK_VER=.*/FK_VER="${{ inputs.version }}"/' build/ckbuild.sh
+          echo "✅ Kernel renamed to DEMONITY ${{ inputs.version }}"
+
+      - name: 🎁 Use custom AnyKernel3 installer
+        run: |
+          NEW="https://github.com/DEMONNICA/AnyKernel3-trinket"
+          sed -i "s#^AK3_URL=.*#AK3_URL=\"$NEW\"#" build/ckbuild.sh
+          grep -rIl "AnyKernel3" build 2>/dev/null | xargs -r sed -i \
+            -e "s#https://github.com/Flopster101/AnyKernel3[A-Za-z0-9._-]*#$NEW#g" \
+            -e "s#https://github.com/FlopKernel-Series/AnyKernel3-trinket#$NEW#g"
+          echo "✅ Installer set"
+
+      - name: 🪇 Use MamboSU driver (MamboSU only)
+        if: matrix.variant == 'MamboSU'
+        env:
+          MAMBOSU_REF: 95d8c89
+        run: |
+          set -e
+          git clone --filter=blob:none --no-checkout --branch xxksu https://github.com/RapliVx/KernelSU /tmp/mambosu
+          git -C /tmp/mambosu checkout "$MAMBOSU_REF"
+          D=/tmp/mambosu/kernel
+          test -f "$D/Makefile"
+          grep -q 'com.rapli.mambosu' "$D/Makefile"
+          echo "Driver commit : $(git -C /tmp/mambosu log -1 --format='%h (%cd) %s' --date=short)"
+          echo "KSU_VERSION   : $(grep -oE 'KSU_VERSION=[0-9]+' "$D/Makefile" | head -1)"
+          rm -rf drivers/xxksu/kernel
+          cp -r "$D" drivers/xxksu/kernel
+          grep -v -E 'KSU_SUSFS|KSU_KPROBES_KSUD' arch/arm64/configs/xxksu.config > /tmp/mambosu.config
+          mv /tmp/mambosu.config arch/arm64/configs/xxksu.config
+          grep -q 'CK_TYPE="XXKSU-SUSFS"' build/ckbuild.sh
+          grep -q 'CK_TYPE_SHORT="XXK"' build/ckbuild.sh
+          sed -i 's/CK_TYPE="XXKSU-SUSFS"/CK_TYPE="MamboSU"/; s/CK_TYPE_SHORT="XXK"/CK_TYPE_SHORT="MBS"/' build/ckbuild.sh
+          echo "--- xxksu.config used for this build ---"
+          cat arch/arm64/configs/xxksu.config
+          echo "✅ MamboSU driver installed"
+
+      - name: 🪪 Trust KowSU manager signature (KowSU only)
+        if: matrix.variant == 'KowSU'
+        env:
+          KOWSU_SIZE: "0x375"
+          KOWSU_HASH: "484fcba6e6c43b1fb09700633bf2fb4758f13cb0b2f4457b80d075084b26c588"
+        run: |
+          set -e
+          python3 - << 'PY'
+          import os, re, sys
+          p = 'drivers/xxksu/kernel/manager/apk_sign.c'
+          s = open(p, encoding='utf-8').read()
+          pat = re.compile(r'^([ \t]*)if \(check_v2_signature\(path, EXPECTED_SIZE, EXPECTED_HASH\)\)', re.M)
+          found = pat.findall(s)
+          if len(found) != 1:
+              sys.exit('anchor not found exactly once: %d' % len(found))
+          ind = found[0]
+          add = '%sif (check_v2_signature(path, %s, "%s"))\n%s\treturn true;\n' % (ind, os.environ['KOWSU_SIZE'], os.environ['KOWSU_HASH'], ind)
+          s = pat.sub(lambda m: add + m.group(0), s, count=1)
+          open(p, 'w', encoding='utf-8').write(s)
+          PY
+          grep -n -B2 -A4 "$KOWSU_HASH" drivers/xxksu/kernel/manager/apk_sign.c
+          grep -q 'CK_TYPE="XXKSU-SUSFS"' build/ckbuild.sh
+          grep -q 'CK_TYPE_SHORT="XXK"' build/ckbuild.sh
+          sed -i 's/CK_TYPE="XXKSU-SUSFS"/CK_TYPE="KowSU"/; s/CK_TYPE_SHORT="XXK"/CK_TYPE_SHORT="KOW"/' build/ckbuild.sh
+          echo "✅ KowSU manager signature added to the XXKSU driver"
+
+      - name: 🪪 Use SukiSU Nova manager signature (SukiSU-Nova only)
+        if: matrix.variant == 'SukiSU-Nova'
+        env:
+          NOVA_SIZE: "0x35c"
+          NOVA_HASH: "947ae944f3de4ed4c21a7e4f7953ecf351bfa2b36239da37a34111ad29993eef"
+        run: |
+          set -e
+          F=$(find drivers/sukisu -name apk_sign.c | head -1)
+          test -n "$F"
+          echo "File: $F"
+          grep -n -E "check_v2_signature|apk_sign_keys|is_manager_apk|EXPECTED_|MULTI_MANAGER" "$F" | head -60
+          BAKASU_HASH=$(grep -rhE 'EXPECTED_HASH_BAKASU' drivers/sukisu/kernel --include=Makefile --include=Kbuild --include='*.h' --include='*.mk' | grep -oE '[0-9a-f]{64}' | head -1 || true)
+          echo "BakaSU hash found in build files: ${BAKASU_HASH:-none}"
+          grep -rn -E 'EXPECTED_(SIZE|HASH)_BAKASU' drivers/sukisu/kernel | grep -v "$F" | head -10 || true
+          echo "BAKASU_HASH=$BAKASU_HASH" >> "$GITHUB_ENV"
+          python3 - "$F" << 'PY'
+          import os, re, sys
+          p = sys.argv[1]
+          size = os.environ['NOVA_SIZE']
+          digest = os.environ['NOVA_HASH']
+          s = open(p, encoding='utf-8').read()
+          if digest in s:
+              print('Nova signature already present, nothing to patch')
+              sys.exit(0)
+          pat = re.compile(r'^[ \t]*\{\s*EXPECTED_SIZE_BAKASU\s*,\s*EXPECTED_HASH_BAKASU\s*\},?[^\n]*$', re.M)
+          found = pat.findall(s)
+          if len(found) != 1:
+              sys.exit('BakaSU key entry not found exactly once: %d' % len(found))
+          entry = '\t{%s, "%s"},' % (size, digest)
+          s = pat.sub(lambda m: entry, s, count=1)
+          open(p, 'w', encoding='utf-8').write(s)
+          print('patched: BakaSU key replaced by SukiSU Nova key')
+          PY
+          git diff -- drivers/sukisu | head -40
+          grep -q "$NOVA_HASH" "$F"
+          if grep -q 'EXPECTED_HASH_BAKASU' "$F"; then
+            echo "❌ BakaSU key is still referenced in $F"
+            exit 1
+          fi
+          grep -n 'CK_TYPE' build/ckbuild.sh | head -10
+          grep -q 'CK_TYPE_SHORT="BK"' build/ckbuild.sh
+          sed -i 's/CK_TYPE_SHORT="BK"/CK_TYPE_SHORT="SKN"/' build/ckbuild.sh
+          sed -i 's/CK_TYPE="BakaSU[^"]*"/CK_TYPE="SukiSU-Nova"/' build/ckbuild.sh
+          echo "✅ SukiSU Nova is the only trusted manager in this kernel"
+
+      - name: 🔨 Build kernel (ckbuild.sh)
+        run: |
+          echo 0 > ../chat
+          echo 0 > ../chat_test
+          echo 0 > ../bot_token
+
+          export KBUILD_BUILD_USER=DEMONITY
+          export KBUILD_BUILD_HOST=DEMONITY-CI
+
+          # Matikan upload log ke 0x0.st (sering hang belasan menit)
+          sed -i 's/^LOG_UPLOAD=.*/LOG_UPLOAD=0/' build/ckbuild.sh
+          grep -n '^LOG_UPLOAD=' build/ckbuild.sh || true
+
+          case "${{ matrix.variant }}" in
+            Vanilla)        ARG="" ;;
+            KSUNext-SUSFS)  ARG="k" ;;
+            BakaSU-SUSFS)   ARG="s" ;;
+            XXKSU-SUSFS)    ARG="x" ;;
+            MamboSU)        ARG="x" ;;
+            KowSU)          ARG="x" ;;
+            SukiSU-Nova)    ARG="s" ;;
+          esac
+
+          chmod +x build/ckbuild.sh
+          sleep $((RANDOM % 45))
+          for attempt in 1 2 3 4; do
+            rm -f build/*.zip
+            bash build/ckbuild.sh "${{ inputs.device }}" $ARG 2>&1 | tee build.log || true
+            if ls build/*.zip >/dev/null 2>&1; then
+              break
+            fi
+            if [ "$attempt" -lt 4 ] && grep -qE "not in gzip format|Error is not recoverable|ld.lld: not found" build.log; then
+              echo "🔁 Toolchain download failed, retrying (attempt $attempt)..."
+              rm -rf ../toolchains
+              sleep $((20 + RANDOM % 40))
+            else
+              break
+            fi
+          done
+          ls -la build/*.zip
+          echo "✅ Build finished"
+
+      - name: 🔎 Verify KALLSYMS for KernelPatch (Vanilla only)
+        if: matrix.variant == 'Vanilla'
+        run: |
+          CFG=$(find out -maxdepth 2 -name .config | head -1)
+          if [ -z "$CFG" ]; then
+            echo "❌ Build config not found: cannot verify KALLSYMS."
+            exit 1
+          fi
+          grep -E '^CONFIG_KALLSYMS(_ALL)?=y' "$CFG"
+          grep -q '^CONFIG_KALLSYMS=y' "$CFG" && grep -q '^CONFIG_KALLSYMS_ALL=y' "$CFG"
+          echo "✅ KALLSYMS requirements verified"
+
+      - name: 🔎 Verify MamboSU driver (MamboSU only)
+        if: matrix.variant == 'MamboSU'
+        run: |
+          CFG=$(find out -maxdepth 2 -name .config | head -1)
+          test -n "$CFG"
+          grep -E '^CONFIG_KSU(_XXKSU|_TAMPER_SYSCALL_TABLE)?=y' "$CFG"
+          grep -q '^CONFIG_KSU=y' "$CFG"
+          grep -q '^CONFIG_KSU_XXKSU=y' "$CFG"
+          grep -q '^CONFIG_KSU_TAMPER_SYSCALL_TABLE=y' "$CFG"
+          if grep -q '^CONFIG_KSU_SUSFS=y' "$CFG"; then
+            echo "❌ SUSFS is unexpectedly enabled in a MamboSU build."
+            exit 1
+          fi
+          if [ -f out/vmlinux ]; then
+            echo "MamboSU package string occurrences in vmlinux: $(grep -c -a 'com.rapli.mambosu' out/vmlinux)"
+            grep -q -a 'com.rapli.mambosu' out/vmlinux
+          fi
+          echo "✅ MamboSU driver verified"
+
+      - name: 🔎 Verify KowSU signature in the kernel (KowSU only)
+        if: matrix.variant == 'KowSU'
+        env:
+          KOWSU_HASH: "484fcba6e6c43b1fb09700633bf2fb4758f13cb0b2f4457b80d075084b26c588"
+          OFFICIAL_HASH: "c371061b19d8c7d7d6133c6a9bafe198fa944e50c1b31c9d8daa8d7f1fc2d2d6"
+        run: |
+          CFG=$(find out -maxdepth 2 -name .config | head -1)
+          test -n "$CFG"
+          grep -E '^CONFIG_KSU' "$CFG"
+          grep -q '^CONFIG_KSU=y' "$CFG"
+          grep -q '^CONFIG_KSU_XXKSU=y' "$CFG"
+          grep -q '^CONFIG_KSU_SUSFS=y' "$CFG"
+          if [ -f out/vmlinux ]; then
+            echo "KowSU hash occurrences in vmlinux   : $(grep -c -a "$KOWSU_HASH" out/vmlinux)"
+            echo "Official hash occurrences in vmlinux: $(grep -c -a "$OFFICIAL_HASH" out/vmlinux)"
+            grep -q -a "$KOWSU_HASH" out/vmlinux
+            grep -q -a "$OFFICIAL_HASH" out/vmlinux
+          fi
+          echo "✅ Kernel trusts both the official and the KowSU manager, SUSFS enabled"
+
+      - name: 🔎 Verify SukiSU Nova signature in the kernel (SukiSU-Nova only)
+        if: matrix.variant == 'SukiSU-Nova'
+        env:
+          NOVA_HASH: "947ae944f3de4ed4c21a7e4f7953ecf351bfa2b36239da37a34111ad29993eef"
+        run: |
+          CFG=$(find out -maxdepth 2 -name .config | head -1)
+          test -n "$CFG"
+          grep -E '^CONFIG_KSU' "$CFG"
+          grep -q '^CONFIG_KSU=y' "$CFG"
+          grep -q '^CONFIG_KSU_SUKI=y' "$CFG"
+          grep -q '^CONFIG_KSU_SUSFS=y' "$CFG"
+          if grep -q '^CONFIG_KSU_MULTI_MANAGER_SUPPORT=y' "$CFG"; then
+            echo "❌ Multi-manager support is enabled, other managers would be trusted."
+            exit 1
+          fi
+          if [ -f out/vmlinux ]; then
+            echo "Nova hash occurrences in vmlinux: $(grep -c -a "$NOVA_HASH" out/vmlinux)"
+            grep -q -a "$NOVA_HASH" out/vmlinux
+            if [ -n "$BAKASU_HASH" ]; then
+              echo "BakaSU hash occurrences in vmlinux: $(grep -c -a "$BAKASU_HASH" out/vmlinux)"
+              if grep -q -a "$BAKASU_HASH" out/vmlinux; then
+                echo "❌ BakaSU manager key is still present in the kernel."
+                exit 1
+              fi
+            else
+              echo "⚠️ BakaSU hash was not found in the build files, absence check skipped."
+            fi
+          fi
+          echo "✅ Kernel trusts only the SukiSU Nova manager, SUSFS enabled"
+
+      - name: 🏷️ Rename zip to DEMONITY
+        run: |
+          for f in build/Floppy_*.zip; do
+            mv "$f" "build/$(basename "$f" | sed 's/^Floppy_/DEMONITY_/')"
+          done
+          ls -la build/*.zip
+
+      - name: ✨ Fix installer credit (DEMONITY)
+        continue-on-error: true
+        run: |
+          python3 - << 'PYEOF'
+          import glob, os, re, zipfile
+
+          VERSION = "${{ inputs.version }}"
+          BANNER = 'kernel.string=DEMONITY ' + VERSION + ' | based on FloppyKernel by @Flopster101'
+
+          zips = glob.glob('build/DEMONITY_*.zip')
+          if not zips:
+              print('WARN: no DEMONITY zip found, step skipped')
+              raise SystemExit(0)
+
+          for z in zips:
+              tmp = z + '.tmp'
+              with zipfile.ZipFile(z) as zin, zipfile.ZipFile(tmp, 'w', zipfile.ZIP_DEFLATED) as zout:
+                  for info in zin.infolist():
+                      data = zin.read(info.filename)
+                      if info.filename == 'anykernel.sh':
+                          text = data.decode()
+                          fixed = re.sub(r'(?m)^kernel\.string=.*$', lambda m: BANNER, text, count=1)
+                          if fixed == text:
+                              print('WARN: kernel.string unchanged')
+                          data = fixed.encode()
+                      zout.writestr(info, data, compress_type=info.compress_type)
+              os.replace(tmp, z)
+              print('OK: installer credit fixed in', os.path.basename(z))
+          PYEOF
+
+      - name: 📤 Upload kernel zip
+        uses: actions/upload-artifact@v7
+        with:
+          path: build/DEMONITY_*.zip
+          archive: false
+          if-no-files-found: error
+
+      - name: 🧰 Build boot flasher template (Vanilla only)
+        if: matrix.variant == 'Vanilla'
+        run: |
+          set -e
+          T="$(mktemp -d)"
+          D="$T/META-INF/com/google/android"
+          mkdir -p "$D" flasher
+          cat > "$D/updater-script" <<'EOF'
+          #MAGISK
+          EOF
+          cat > "$D/update-binary" <<'EOF'
+          #!/sbin/sh
+          OUTFD=$2
+          ZIP=$3
+
+          say() {
+            echo "ui_print $1" > /proc/self/fd/$OUTFD
+            echo "ui_print" > /proc/self/fd/$OUTFD
+          }
+
+          stop_with() {
+            say " "
+            say "Operation stopped: $1"
+            say "The boot partition was not modified."
+            exit 1
+          }
+
+          show_usage() {
+            say " "
+            say "How to use this package"
+            say "1. Flash the DEMONITY Vanilla kernel and boot Android."
+            say "2. Reboot to recovery, choose Backup, select only Boot"
+            say "   and swipe to start. The image is saved as boot.emmc.win"
+            say "   in TWRP/BACKUPS on internal storage."
+            say "3. Copy boot.emmc.win out of that folder and rename it"
+            say "   to boot.img."
+            say "4. Open boot.img with APatch, FolkPatch or Aster, patch"
+            say "   it and choose your own SuperKey."
+            say "5. Rename the patched image to boot.img and add it to"
+            say "   the root of this zip using a file manager."
+            say "6. Flash this zip in recovery and reboot."
+            say " "
+            say "This package also saves a backup of the current boot"
+            say "partition to internal storage before writing. To restore"
+            say "it, use Install > Install Image > Boot in recovery."
+            say " "
+            say "Never patch an image that is already patched."
+          }
+
+          say "=============================================="
+          say "  DEMONITY Boot Image Flasher"
+          say "  For APatch, FolkPatch and Aster users"
+          say "=============================================="
+
+          mkdir -p /tmp/kpflash
+          unzip -o "$ZIP" boot.img -d /tmp/kpflash >/dev/null 2>&1
+          if [ ! -f /tmp/kpflash/boot.img ]; then
+            show_usage
+            stop_with "boot.img was not found in this package."
+          fi
+
+          IMG=/tmp/kpflash/boot.img
+          BOOT=""
+          for p in /dev/block/bootdevice/by-name/boot /dev/block/by-name/boot; do
+            if [ -e "$p" ]; then
+              BOOT="$p"
+              break
+            fi
+          done
+          [ -z "$BOOT" ] && stop_with "the boot partition could not be located."
+
+          ISIZE=$(wc -c < "$IMG")
+          PSIZE=$(blockdev --getsize64 "$BOOT" 2>/dev/null)
+          say "Boot partition : $BOOT"
+          say "Image size     : $ISIZE bytes"
+          [ -n "$PSIZE" ] && say "Partition size : $PSIZE bytes"
+
+          MAGIC=$(dd if="$IMG" bs=8 count=1 2>/dev/null)
+          [ "$MAGIC" = "ANDROID!" ] || stop_with "boot.img is not a valid Android boot image."
+          [ "$ISIZE" -lt 1000000 ] && stop_with "boot.img is too small and appears to be corrupted."
+          if [ -n "$PSIZE" ] && [ "$ISIZE" -gt "$PSIZE" ]; then
+            stop_with "boot.img is larger than the boot partition."
+          fi
+
+          BK="/sdcard/DEMONITY-boot-backup-$(date +%Y%m%d-%H%M%S).img"
+          say "Saving a backup of the current boot partition to:"
+          say "$BK"
+          dd if="$BOOT" of="$BK" bs=4096 2>/dev/null
+
+          say "Writing boot image..."
+          dd if="$IMG" of="$BOOT" bs=4096 2>/dev/null || stop_with "writing to the boot partition failed. Restore the backup above."
+          sync
+
+          say "Verifying..."
+          SUM1=$(md5sum < "$IMG" | cut -d' ' -f1)
+          SUM2=$(head -c "$ISIZE" "$BOOT" | md5sum | cut -d' ' -f1)
+          if [ "$SUM1" != "$SUM2" ]; then
+            say " "
+            say "Verification failed. Do not reboot."
+            say "Flash this package again or restore the backup above."
+            exit 1
+          fi
+
+          say " "
+          say "Boot image flashed and verified successfully."
+          say "Reboot the system, open your manager and enter your SuperKey."
+          exit 0
+          EOF
+          cat > "$T/README.txt" <<'EOF'
+          DEMONITY Boot Image Flasher
+          For APatch, FolkPatch and Aster users
+
+          This package writes a patched boot image to the boot partition and verifies the result.
+          A timestamped backup of the previous boot partition is saved to internal storage first.
+
+          Usage
+          1. Flash the DEMONITY Vanilla kernel package in recovery and boot Android.
+          2. Get the boot image: reboot to recovery, choose Backup, select only Boot and swipe to start.
+             The image is saved as boot.emmc.win in TWRP/BACKUPS/<device>/<date>/ on internal storage.
+          3. Copy boot.emmc.win out of that folder and rename it to boot.img.
+          4. Open boot.img with APatch, FolkPatch or Aster, patch it and choose your own SuperKey.
+             The patched image is written to the Download folder.
+          5. Rename the patched image to boot.img and add it to the root of this zip
+             (next to the META-INF folder) using a file manager that can edit archives.
+          6. Flash this zip in recovery, then reboot and enter your SuperKey in the manager.
+
+          Backup and restore
+          - This package saves DEMONITY-boot-backup-<date>-<time>.img to internal storage before writing.
+          - To restore, flash that file in recovery with Install > Install Image > Boot.
+          - Your own TWRP backup from step 2 can be restored with Restore > Boot.
+
+          Notes
+          - Only patch an image that has not been patched before.
+          - Keep the backups until the new setup is confirmed working.
+          - Unofficial build. Use at your own risk.
+          EOF
+          chmod 755 "$D/update-binary"
+          (cd "$T" && zip -qr9 "$GITHUB_WORKSPACE/flasher/DEMONITY-Flasher.zip" .)
+          ls -la flasher/
+
+      - name: 📤 Upload boot flasher template
+        if: matrix.variant == 'Vanilla'
+        uses: actions/upload-artifact@v7
+        with:
+          path: flasher/DEMONITY-Flasher.zip
+          archive: false
+          if-no-files-found: error
+
+      - name: 📨 Send to Telegram
+        if: success()
+        continue-on-error: true
+        env:
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TG_THREAD: ${{ secrets.TELEGRAM_THREAD_ID }}
+        run: |
+          if [ -z "$TG_TOKEN" ] || [ -z "$TG_CHAT" ]; then
+            echo "⏭️ Telegram secrets not set, skipping."
+            exit 0
+          fi
+          ZIP=$(ls build/DEMONITY_*.zip | head -1)
+          SIZE=$(du -h "$ZIP" | cut -f1)
+          KVER=$(awk '/^VERSION =/{v=$3} /^PATCHLEVEL =/{p=$3} /^SUBLEVEL =/{s=$3} END{print v"."p"."s}' Makefile)
+          LINK_AP='<a href="https://t.me/APatch_nightly">APatch</a>'
+          LINK_FP='<a href="https://github.com/LyraVoid/FolkPatch/releases">FolkPatch</a>'
+          LINK_AS='<a href="https://github.com/LyraVoid/Aster/releases">Aster</a>'
+          case "${{ matrix.variant }}" in
+            Vanilla)
+              ROOT="None built in"; SUSFS="No"; MANAGER="-" ;;
+            KSUNext-SUSFS)
+              ROOT="KernelSU-Next"; SUSFS="Yes"
+              MANAGER='<a href="https://t.me/ksunext_ci">KernelSU-Next (CI builds)</a>' ;;
+            BakaSU-SUSFS)
+              ROOT="BakaSU"; SUSFS="Yes"
+              MANAGER='<a href="https://t.me/BakaSU_Grp/194821">BakaSU (CI builds)</a>' ;;
+            XXKSU-SUSFS)
+              ROOT="XXKSU"; SUSFS="Yes"
+              MANAGER='<a href="https://t.me/KernelSU_group/3234">KernelSU official (CI builds)</a>' ;;
+            MamboSU)
+              ROOT="MamboSU"; SUSFS="No"
+              MANAGER='<a href="https://t.me/WebsArch">MamboSU (CI builds)</a>' ;;
+            KowSU)
+              ROOT="KowSU"; SUSFS="Yes"
+              MANAGER='<a href="https://t.me/kowsu_build">KowSU (CI builds)</a>' ;;
+            SukiSU-Nova)
+              ROOT="SukiSU Nova"; SUSFS="Yes"
+              MANAGER='<a href="https://t.me/Sukiksu/7114">SukiSU Nova (CI builds)</a>' ;;
+            *)
+              ROOT="-"; SUSFS="-"; MANAGER="-" ;;
+          esac
+          BUILD_DATE=$(date -u +%Y-%m-%d)
+          CAPTION=$(printf '<b>DEMONITY Kernel %s</b>\n%s | %s | Linux %s\n<b>Root:</b> %s\n<b>SUSFS:</b> %s\n<b>Manager:</b> %s\n<b>Size:</b> %s | <b>Date:</b> %s (UTC)\n\n<b><u>Note:</u></b>\n<blockquote>Use a manager version equal to or newer than the kernel driver version.</blockquote>\n\n<b><u>Disclaimer:</u></b>\n<blockquote>Flash at your own risk, back up boot first.</blockquote>\n\n<b>Build:</b> Unofficial\n<b>Source:</b> <a href="https://github.com/%s">GitHub</a>\n<b>Credits:</b> <a href="https://github.com/FlopKernel-Series/flop_trinket-mi_kernel">FloppyKernel</a> by <a href="https://github.com/Flopster101">Flopster101</a> (GPL-2.0)' \
+            "${{ inputs.version }}" "${{ inputs.device }}" "${{ matrix.variant }}" "$KVER" "$ROOT" "$SUSFS" "$MANAGER" "$SIZE" "$BUILD_DATE" "${{ github.repository }}")
+          THREAD=()
+          if [ -n "$TG_THREAD" ]; then THREAD=(--form-string message_thread_id="$TG_THREAD"); fi
+          if [ "${{ matrix.variant }}" = "Vanilla" ]; then
+            FLASHER="flasher/DEMONITY-Flasher.zip"
+            ALBUM_CAPTION=$(printf '<b>DEMONITY Kernel %s</b>\n%s | %s | Linux %s\n<b>Root:</b> none built in\n<b>Patch with:</b> %s · %s · %s\n<b>Size:</b> %s | <b>Date:</b> %s (UTC)\n\n<blockquote expandable><b>Root setup (optional)</b>\n1. Flash the kernel zip and boot Android.\n2. In recovery choose Backup, select only Boot. Copy boot.emmc.win from TWRP/BACKUPS and rename it to boot.img.\n3. Patch boot.img with APatch, FolkPatch or Aster and choose your SuperKey.\n4. Rename the patched image to boot.img and add it to the root of DEMONITY-Flasher.zip using a file manager.\n5. Flash DEMONITY-Flasher.zip in recovery, reboot and enter your SuperKey.\nThe flasher saves a backup of your current boot partition first.</blockquote>\n\n<b><u>Disclaimer:</u></b>\n<blockquote>Flash at your own risk.</blockquote>\n\n<b>Build:</b> Unofficial\n<b>Source:</b> <a href="https://github.com/%s">GitHub</a>\n<b>Credits:</b> <a href="https://github.com/FlopKernel-Series/flop_trinket-mi_kernel">FloppyKernel</a> by <a href="https://github.com/Flopster101">Flopster101</a> (GPL-2.0)' \
+              "${{ inputs.version }}" "${{ inputs.device }}" "${{ matrix.variant }}" "$KVER" "$LINK_AP" "$LINK_FP" "$LINK_AS" "$SIZE" "$BUILD_DATE" "${{ github.repository }}")
+            MEDIA=$(CAP="$ALBUM_CAPTION" python3 -c 'import json,os;print(json.dumps([{"type":"document","media":"attach://kernel"},{"type":"document","media":"attach://flasher","caption":os.environ["CAP"],"parse_mode":"HTML"}]))')
+            if curl -sS --fail -o /dev/null \
+              --form-string chat_id="$TG_CHAT" "${THREAD[@]}" \
+              -F kernel=@"$ZIP" -F flasher=@"$FLASHER" --form-string media="$MEDIA" \
+              "https://api.telegram.org/bot${TG_TOKEN}/sendMediaGroup"; then
+              echo "✅ Kernel and flasher sent as one album"
+            else
+              echo "⚠️ Album failed, sending both zips separately"
+              curl -sS --fail -o /dev/null \
+                --form-string chat_id="$TG_CHAT" "${THREAD[@]}" --form-string parse_mode=HTML \
+                -F document=@"$ZIP" --form-string caption="$ALBUM_CAPTION" \
+                "https://api.telegram.org/bot${TG_TOKEN}/sendDocument"
+              curl -sS --fail -o /dev/null \
+                --form-string chat_id="$TG_CHAT" "${THREAD[@]}" \
+                -F document=@"$FLASHER" \
+                "https://api.telegram.org/bot${TG_TOKEN}/sendDocument"
+              echo "✅ Sent separately"
+            fi
+          else
+            curl -sS --fail -o /dev/null \
+              --form-string chat_id="$TG_CHAT" "${THREAD[@]}" --form-string parse_mode=HTML \
+              -F document=@"$ZIP" --form-string caption="$CAPTION" \
+              "https://api.telegram.org/bot${TG_TOKEN}/sendDocument"
+            echo "✅ Sent to Telegram"
+          fi
+
+      - name: ❌ Notify Telegram on failure
+        if: failure()
+        env:
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TG_THREAD: ${{ secrets.TELEGRAM_THREAD_ID }}
+        run: |
+          [ -n "$TG_TOKEN" ] && [ -n "$TG_CHAT" ] || exit 0
+          THREAD=()
+          if [ -n "$TG_THREAD" ]; then THREAD=(-d message_thread_id="$TG_THREAD"); fi
+          MSG=$(printf 'DEMONITY build FAILED\nVariant: %s | Device: %s\nLog: %s' \
+            "${{ matrix.variant }}" "${{ inputs.device }}" \
+            "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}")
+          curl -sS -o /dev/null \
+            -d chat_id="$TG_CHAT" "${THREAD[@]}" \
+            --data-urlencode text="$MSG" \
+            "https://api.telegram.org/bot${TG_TOKEN}/sendMessage"
+
+      - name: 📝 Upload build log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: log-${{ matrix.variant }}-${{ inputs.device }}
+          path: build.log
